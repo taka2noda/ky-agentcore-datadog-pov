@@ -101,8 +101,9 @@ Lambda環境変数との干渉が原因であることが判明しました）�
 
 **このコードはAPMトレースを紐づけるためだけに存在し、エージェントの動作・ビジネスロジックとは完全に独立しています**
 （該当箇所: `functions/worker/services/agent_service.py` の `_current_traceparent()` とその呼び出し部分、
-`agent/agent.py` の `_activate_incoming_trace_context()`）。トレース連結が不要であれば、これらの関数呼び出しを
-削除するだけで元の実装（Lambda側とAgentCore側が独立したトレースとしてDatadogに届く状態）に戻せます。
+`agent/agent.py` の `_activate_incoming_trace_context()` と、それが作った連結先となる
+`with tracer.trace("agent.invoke"):` スパン）。トレース連結が不要であれば、これらの呼び出しを削除するだけで
+元の実装（Lambda側とAgentCore側が独立したトレースとしてDatadogに届く状態）に戻せます。
 
 ## Datadog設定リファレンス（設定箇所と設定内容）
 
@@ -193,8 +194,10 @@ LLMObs.enable(
 ```
 
 `ddtrace` はLangGraph/LangChain/Bedrock呼び出しをこの1回の `enable()` 呼び出しだけで自動計装します
-（手動でのスパン作成コードは不要）。環境変数は `agentcore deploy --env KEY=VALUE ...` で指定します
-（`.bedrock_agentcore.yaml` には保存されないため、デプロイのたびに毎回フルセットで指定する必要がある点に注意）。
+（このスパンツリー自体を作るための手動コードは不要。ただし `agent.py` には後述のトレース連結専用に
+`with tracer.trace("agent.invoke"):` という手動スパンを1箇所だけ追加しています）。環境変数は
+`agentcore deploy --env KEY=VALUE ...` で指定します（`.bedrock_agentcore.yaml` には保存されないため、
+デプロイのたびに毎回フルセットで指定する必要がある点に注意）。
 
 | 環境変数 | 値 | 目的 |
 |---|---|---|
