@@ -1,0 +1,12 @@
+# SAM configuration for ky AgentCore PoV sample app
+# Run: sam deploy --guided to set parameter values
+
+version = 0.1
+
+[default.deploy.parameters]
+stack_name = "ky-agentcore-pov"
+resolve_s3 = true
+s3_prefix = "ky-agentcore-pov"
+region = "us-west-2"
+confirm_changeset = true
+capabilities = "CAPABILITY_IAM"

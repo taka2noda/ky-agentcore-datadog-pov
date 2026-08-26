@@ -1,0 +1,10 @@
+bedrock-agentcore
+langchain
+langchain-aws
+langgraph
+langgraph-checkpoint-aws
+boto3
+requests
+opentelemetry-sdk
+opentelemetry-exporter-otlp-proto-http
+openinference-instrumentation-langchain

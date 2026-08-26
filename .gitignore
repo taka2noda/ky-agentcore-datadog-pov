@@ -1,0 +1,22 @@
+# Internal working notes (contains account-specific details, not for external publication)
+CLAUDE.md
+
+# Claude Code local session settings (tool permission allowlist, not project deliverable)
+.claude/
+
+# agentcore CLI local state (contains account-specific ARNs, role names, memory IDs)
+agent/.bedrock_agentcore.yaml
+agent/.bedrock_agentcore/
+
+# SAM build artifacts
+infra/.aws-sam/
+
+# Python
+__pycache__/
+*.pyc
+
+# Node (if any local tooling is used, e.g. Playwright verification scripts)
+node_modules/
+
+# OS / editor
+.DS_Store
