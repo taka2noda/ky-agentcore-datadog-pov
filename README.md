@@ -4,7 +4,7 @@ Amazon Bedrock AgentCore 上で動く非同期チャットエージェントに�
 E2Eオブザーバビリティ（RUM / APM / LLM Observability）を組み込んだサンプル実装です。
 
 - フロントエンド〜API Gateway〜Lambda〜SQS〜AgentCore Runtime までの非同期構成
-- Datadog RUM Browser SDK、Datadog Lambda Extension、OpenTelemetry の3点を実際に組み込み
+- Datadog RUM Browser SDK、Datadog Lambda Extension、ddtrace LLM Observability の3点を実際に組み込み
 - 実際にAWS上へデプロイし、Datadogにデータが到達することをMCP経由で検証済み
 
 > 本リポジトリは [taka2noda/sample-ai-agent-architectures-agentcore](https://github.com/taka2noda/sample-ai-agent-architectures-agentcore)
@@ -31,12 +31,10 @@ flowchart LR
     end
 
     subgraph AgentCoreRuntime["Amazon Bedrock AgentCore Runtime"]
-        Harness["Harness (BedrockAgentCoreApp)<br/>③ OTel → LLM Observability"]
+        Harness["Harness (BedrockAgentCoreApp)<br/>③ ddtrace/LLM Observability"]
         LangGraphAgent["LangGraph Agent<br/>(create_react_agent)"]
         Harness --> LangGraphAgent
     end
-
-    Note["⚠️ Harness経由の呼び出しのため、<br/>Worker Lambda(APM)とのトレース連結は未達成<br/>（Harnessを介さない構成での再検証を別途予定）"]
 
     User -- "HTTPS" --> CF
     User -. "login (PKCE)" .-> Cognito
@@ -46,12 +44,8 @@ flowchart LR
     APILambda --> SQS
     APILambda --> DDB
     SQS --> Worker
-    Worker -- "invoke_agent_runtime" --> Harness
+    Worker -- "invoke_agent_runtime<br/>(traceParent付与でAPMトレース連結)" --> Harness
     Worker --> DDB
-    Harness -.-> Note
-
-    classDef note fill:#fff3cd,stroke:#d9822b,color:#664d03,text-align:left;
-    class Note note
 ```
 
 | コンポーネント | 役割 |
@@ -73,26 +67,42 @@ flowchart LR
 |---|---|---|
 | ① | 静的フロントエンド | [Datadog RUM Browser SDK](https://docs.datadoghq.com/real_user_monitoring/browser/)（CDN経由）。`allowedTracingUrls` によりAPM/LLM Observabilityとトレースを接続 |
 | ② | API Lambda / Worker Lambda | [Datadog Lambda Extension](https://docs.datadoghq.com/serverless/aws_lambda/) + Pythonランタイム Layer。ハンドラを `datadog_lambda.handler.handler` にリダイレクトし、APMトレース・ログ・Data Streams Monitoringを有効化 |
-| ③ | AgentCore Runtime のハーネス（LangGraph） | Datadog SDKは使わず、OpenTelemetry SDK（`openinference-instrumentation-langchain`）でLangGraph/LLM呼び出しを自動計装し、Datadog OTLPインテークへ直接送信（[LLM Observability](https://docs.datadoghq.com/llm_observability/)） |
+| ③ | AgentCore Runtime のハーネス（LangGraph） | [`ddtrace` の LLM Observability SDK](https://docs.datadoghq.com/llm_observability/)（`LLMObs.enable(...)`）でLangGraph/Bedrock呼び出しを自動計装し、Datadogへ直接送信 |
 
 ### 動作確認結果
 
-実際にAWSへデプロイし、Datadog MCP（Datadogへのクエリツール）を使って以下を確認済みです。
+実際にAWSへデプロイし、Datadog MCP（Datadogへのクエリツール）を使って以下を確認済みです（2026-08-26時点 / `us-west-2` / `ky-agentcore-pov` スタック）。
 
-![verification](docs/datadog-verification-result.png)
+| Datadog計装ポイント | 確認内容 | 状態 |
+|---|---|---|
+| ① RUM | `application: ky-agentcore-pov`。session / view / action / resource イベントの到達 | ✅ 到達確認済み |
+| ② APM (Lambda) | `service: agent-api` / `agent-worker`。`env:dev`, `version:1.0.0` | ✅ 到達確認済み |
+| ③ LLM Observability | `service: ky_agentcore_agent`。LangGraph / ChatBedrockConverse スパン（入出力・トークン数含む） | ✅ 到達確認済み |
 
-- ✅ RUM（session / view / action / resource イベント）がDatadogに到達
-- ✅ APM（`agent-api` / `agent-worker` サービス）のLambdaトレースがDatadogに到達
-- ✅ LLM Observability（`ky_agentcore_agent` サービス）にLangGraph/LLM呼び出しのスパン（入出力・トークン数含む）が到達
-- ✅ RUM ⇔ APM のトレース連結（ブラウザでのAPI呼び出しのtrace_idとLambda側APMトレースのtrace_idが一致）
-- ✅ API Lambda ⇔ Worker Lambda のトレース連結（SQS経由のData Streams Monitoring）
-- ⚠️ **既知の制約**: Worker Lambda ⇔ AgentCore Runtime 間のトレース連結は未達成です。
-  `invoke_agent_runtime` API の `traceParent` パラメータは、AgentCore Runtimeの**Harness（`BedrockAgentCoreApp`）**へ
-  リクエストヘッダーとして転送されないため（コントロールプレーン内部で消費される想定）、
-  Lambda側のAPMトレースとAgentCore側のLLM Observabilityトレースは別のtrace_idになります。
-  双方とも独立してDatadogには届きます。
-  本PoVはAgentCore RuntimeのHarnessを利用する構成のため、この制約はHarnessの仕様に起因すると考えています。
-  Harnessを使わない構成（別途検証予定）でこの制約が解消されるか、切り分けを行う予定です。
+| トレース連結 | 確認内容 | 状態 |
+|---|---|---|
+| ① RUM ⇔ APM | RUMのresourceイベント（`fetch /api/agent`）のtrace_idが、Worker LambdaのAPMトレースと一致することを確認 | ✅ 連結確認済み |
+| ② API Lambda ⇔ Worker Lambda | SQS経由でDatadog Data Streams Monitoring（`DD_DATA_STREAMS_ENABLED`）によりtrace_id連結 | ✅ 連結確認済み |
+| ③ Worker Lambda ⇔ AgentCore | `invoke_agent_runtime` の `traceParent` パラメータ経由でtrace_id連結（詳細は下記） | ✅ 連結確認済み |
+| — 計装方式比較 | ddtrace版（本番）とOTel/openinference版（`agent_otel/`）の両方でLLM Observabilityスパンの到達を個別に確認 | ✅ 両方式で確認済み |
+
+#### Worker Lambda ⇔ AgentCore Runtime のトレース連結について
+
+`invoke_agent_runtime` API は `traceParent`（W3C traceparent形式）パラメータを受け付け、AgentCore Runtimeの
+ハーネスコンテナへHTTPヘッダーとして正しく転送します。ただし **AWS Lambda環境では、Lambda自身のX-Rayセグメント用に
+`_X_AMZN_TRACE_ID` 環境変数が常に設定されており、これが存在すると AgentCore はその値から自動生成したトレース
+コンテキストを優先し、明示的に渡した `traceParent` を無視します**（当初はAgentCoreのHarnessがヘッダーを
+フィルタしていることが原因と推測していましたが、Harnessを介さない構成での切り分け検証により、実際にはこの
+Lambda環境変数との干渉が原因であることが判明しました）。
+
+このため、`invoke_agent_runtime` 呼び出しの直前だけ `_X_AMZN_TRACE_ID` を一時的に除去し、呼び出し後に復元する
+処理を追加しています。除去することでAWS側は `traceParent` から一貫したX-Rayトレースコンテキストを再生成する
+ため、AWS X-Ray側の可視性を失うこともありません。
+
+**このコードはAPMトレースを紐づけるためだけに存在し、エージェントの動作・ビジネスロジックとは完全に独立しています**
+（該当箇所: `functions/worker/services/agent_service.py` の `_current_traceparent()` とその呼び出し部分、
+`agent/agent.py` の `_activate_incoming_trace_context()`）。トレース連結が不要であれば、これらの関数呼び出しを
+削除するだけで元の実装（Lambda側とAgentCore側が独立したトレースとしてDatadogに届く状態）に戻せます。
 
 ## Datadog設定リファレンス（設定箇所と設定内容）
 
@@ -167,15 +177,35 @@ IAMには `secretsmanager:GetSecretValue`（`DatadogApiKeySecretArn`向け）を
 
 **APIキーの格納箇所**: Secrets Manager シークレット（`<STACK_NAME>/datadog-api-key`）に `DD_API_KEY` の値をそのまま保存し、上記 `DD_API_KEY_SECRET_ARN` で参照。
 
-### ③ AgentCore Runtime ハーネス — Datadogへのエクスポート設定
+### ③ AgentCore Runtime ハーネス — ddtrace / LLM Observability
 
-Datadog固有の設定は、生成したOTelスパンをDatadog OTLPインテークへ向けるための以下の環境変数のみ
-（`agentcore deploy --env KEY=VALUE ...` で指定。デプロイのたびに毎回フルセットで指定する必要がある点に注意）。
+**設定箇所**: `agent/agent.py`（モジュール読み込み時に実行する `LLMObs.enable(...)`）
+
+```python
+from ddtrace.llmobs import LLMObs
+
+LLMObs.enable(
+    agent_service=os.environ.get("DD_LLMOBS_ML_APP_NAME", "ky_agentcore_agent"),
+    api_key=os.environ.get("DD_API_KEY"),
+    site=os.environ.get("DD_SITE", "datadoghq.com"),
+    agentless_enabled=True,
+)
+```
+
+`ddtrace` はLangGraph/LangChain/Bedrock呼び出しをこの1回の `enable()` 呼び出しだけで自動計装します
+（手動でのスパン作成コードは不要）。環境変数は `agentcore deploy --env KEY=VALUE ...` で指定します
+（`.bedrock_agentcore.yaml` には保存されないため、デプロイのたびに毎回フルセットで指定する必要がある点に注意）。
 
 | 環境変数 | 値 | 目的 |
 |---|---|---|
-| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | `https://otlp.<DD_SITE>/v1/traces` | Datadog OTLPインテークへの直接送信先 |
-| `OTEL_EXPORTER_OTLP_TRACES_HEADERS` | `dd-api-key=<DD_API_KEY>,dd-otlp-source=llmobs` | 認証キーと、LLM Observability向けルーティング指定 |
+| `DD_API_KEY` | Datadog APIキー | 認証（Agentless送信のため直接指定） |
+| `DD_SITE` | `datadoghq.com` | Datadogサイト |
+| `DD_LLMOBS_ML_APP_NAME` | `ky_agentcore_agent` | LLM Observability上のML App名（サービス識別） |
+| `DD_TRACE_PROPAGATION_STYLE` | `datadog,tracecontext` | RUM/Lambda側と揃えるトレースコンテキスト形式 |
+| `DD_ENV` / `DD_VERSION` | `dev` / `1.0.0` | Unified Service Tagging |
+
+なお `DISABLE_ADOT_OBSERVABILITY` は設定していません。AWS標準のADOT計装（X-Ray/CloudWatch向け）と
+`ddtrace`（Datadog向け）は独立した計装であり、競合しません。
 
 ### 環境変数の対応関係（Unified Service Tagging）
 
@@ -186,10 +216,9 @@ Datadog固有の設定は、生成したOTelスパンをDatadog OTLPインテー
 | フロントエンド (RUM) | dev | 1.0.0 | agent-frontend |
 | API Lambda (APM) | dev | 1.0.0 | agent-api |
 | Worker Lambda (APM) | dev | 1.0.0 | agent-worker |
-| AgentCore Runtime (LLM Observability) | dev | 1.0.0 | `<AGENT_NAME>`（`OTEL_RESOURCE_ATTRIBUTES`のservice.name） |
+| AgentCore Runtime (LLM Observability) | dev | 1.0.0 | `ky_agentcore_agent`（`DD_LLMOBS_ML_APP_NAME`） |
 
-AgentCore側は `OTEL_RESOURCE_ATTRIBUTES` に `deployment.environment.name` / `service.version` を追加することで、
-他の計装ポイントとenv/versionを揃えている（Datadog側でspanの `env` / `version` タグとして反映されることを確認済み）。
+AgentCore側は `DD_ENV` / `DD_VERSION` 環境変数で、他の計装ポイントとenv/versionを揃えている。
 
 ## デプロイ手順
 
@@ -239,15 +268,15 @@ agentcore configure \
   --region <REGION> \
   --non-interactive
 
-# Datadog OTel設定込みでデプロイ（--env は毎回フルセットで指定する必要がある。
+# Datadog ddtrace設定込みでデプロイ（--env は毎回フルセットで指定する必要がある。
 # .bedrock_agentcore.yaml には保存されないため、省略すると計装が無効化される）
 agentcore deploy \
-  --env DISABLE_ADOT_OBSERVABILITY=true \
-  --env OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=http/protobuf \
-  --env OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=https://otlp.<DD_SITE>/v1/traces \
-  --env "OTEL_EXPORTER_OTLP_TRACES_HEADERS=dd-api-key=${DD_API_KEY},dd-otlp-source=llmobs" \
-  --env "OTEL_RESOURCE_ATTRIBUTES=service.name=ky_agentcore_agent,deployment.environment.name=dev,service.version=1.0.0" \
-  --env OTEL_SEMCONV_STABILITY_OPT_IN=gen_ai_latest_experimental
+  --env DD_API_KEY="${DD_API_KEY}" \
+  --env DD_SITE=<DD_SITE> \
+  --env DD_LLMOBS_ML_APP_NAME=ky_agentcore_agent \
+  --env DD_TRACE_PROPAGATION_STYLE=datadog,tracecontext \
+  --env DD_ENV=dev \
+  --env DD_VERSION=1.0.0
 ```
 
 デプロイ後に出力される Agent ARN / Memory ID を、Memory機能用にSSMパラメータへ保存します。
@@ -303,11 +332,59 @@ aws cloudformation deploy \
   --parameter-overrides FrontendUrl=https://<CLOUDFRONT_DOMAIN>
 ```
 
+### 6.（オプション）計装方式比較用エージェント（`agent_otel`）のデプロイ
+
+`agent/agent.py`（ddtrace版）との比較検証用に、OTel/openinference版のエージェントを別のAgentCore Runtimeとして
+デプロイできます。本番の実行ロールとは分離した専用ロールを使うため、まずロールを作成します。
+
+```bash
+aws iam create-role --role-name <OTEL_TEST_ROLE_NAME> \
+  --assume-role-policy-document '{
+    "Version": "2012-10-17",
+    "Statement": [{"Effect": "Allow", "Principal": {"Service": "bedrock-agentcore.amazonaws.com"}, "Action": "sts:AssumeRole"}]
+  }'
+
+# infra/cognito.yaml の AgentCoreExecutionRole と同内容のインラインポリシーを付与
+# （S3リソースパスのみ bedrock-agentcore-*/<AGENT_NAME>/* に変更）
+aws iam put-role-policy --role-name <OTEL_TEST_ROLE_NAME> \
+  --policy-name AgentCoreRuntimePolicy --policy-document file://otel-test-policy.json
+```
+
+`agentcore configure` はプロジェクトディレクトリ外のエントリポイントを許可しないため、`agent_otel/` を
+カレントディレクトリにして構成します（`agent/`とは別の `.bedrock_agentcore.yaml` になります）。
+
+```bash
+cd agent_otel
+agentcore configure \
+  --entrypoint agent.py \
+  --name ky_agentcore_agent_otel \
+  --execution-role "$(aws iam get-role --role-name <OTEL_TEST_ROLE_NAME> --query 'Role.Arn' --output text)" \
+  --deployment-type direct_code_deploy \
+  --runtime PYTHON_3_11 \
+  --region <REGION> \
+  --non-interactive
+
+agentcore launch --agent ky_agentcore_agent_otel \
+  --env DISABLE_ADOT_OBSERVABILITY=true \
+  --env OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=http/protobuf \
+  --env OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=https://otlp.<DD_SITE>/v1/traces \
+  --env "OTEL_EXPORTER_OTLP_TRACES_HEADERS=dd-api-key=${DD_API_KEY},dd-otlp-source=llmobs" \
+  --env "OTEL_RESOURCE_ATTRIBUTES=service.name=ky_agentcore_agent_otel,deployment.environment.name=dev,service.version=1.0.0" \
+  --env OTEL_SEMCONV_STABILITY_OPT_IN=gen_ai_latest_experimental
+```
+
+`agent_otel/agent.py` は本番と同じSSMパラメータ（`/agentcore/memory-id` / `/dynamo/conversation-table`）を
+参照するため、事前に手順2・4を完了させておく必要があります。
+
 ## ディレクトリ構成
 
 ```
 .
-├── agent/                    # AgentCore Runtime にデプロイするLangGraphエージェント
+├── agent/                    # AgentCore Runtime にデプロイするLangGraphエージェント（本番、ddtrace採用）
+│   ├── agent.py
+│   ├── requirements.txt
+│   └── no_harness/            # 診断用: Harnessを使わない生Starlette実装（下記「計装方式の比較」参照）
+├── agent_otel/                # 計装方式比較用: OTel/openinference版のエージェント実装
 │   ├── agent.py
 │   └── requirements.txt
 ├── functions/
@@ -316,22 +393,46 @@ aws cloudformation deploy \
 │   └── conversations/         # 会話履歴一覧・取得Lambda
 ├── frontend/
 │   └── index.html            # 静的フロントエンド（RUM組み込み済み）
-├── infra/
-│   ├── cognito.yaml           # 共有Cognito基盤
-│   ├── template.yaml          # SAMテンプレート（API/SQS/Worker/CloudFront/S3）
-│   └── samconfig.toml
-└── docs/
-    └── datadog-verification-result.png
+└── infra/
+    ├── cognito.yaml           # 共有Cognito基盤
+    ├── template.yaml          # SAMテンプレート（API/SQS/Worker/CloudFront/S3）
+    └── samconfig.toml
 ```
+
+## 計装方式の比較（ddtrace vs OTel）
+
+本番の`agent/agent.py`は`ddtrace`のLLM Observability SDKを採用していますが、比較検証のため
+OpenTelemetry SDK + `openinference-instrumentation-langchain`版の実装を`agent_otel/agent.py`として
+別途AgentCore Runtimeにデプロイし、両方が実際にDatadogへスパンを送信することを確認しています。
+
+| | `agent/agent.py`（ddtrace） | `agent_otel/agent.py`（OTel/openinference） |
+|---|---|---|
+| 計装コード | `LLMObs.enable(...)` の1回呼び出しのみ | `TracerProvider` + `BatchSpanProcessor` + `OTLPSpanExporter` + `LangChainInstrumentor().instrument(...)` の組み立てが必要 |
+| Datadogへの送信経路 | Agentless（`DD_API_KEY`を直接指定） | Datadog OTLPインテークへの直接送信（`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`） |
+| スパンの粒度 | starlette.request → agent.invoke → langgraph.request → langchain.request → bedrock_runtime.command → urllib3.request まで詳細に分解 | LangGraph実行・LLM呼び出し単位（`operationname: Internal`、`resourcename: LangGraph` / `ChatBedrockConverse`） |
+| ADOTとの関係 | 独立（`DISABLE_ADOT_OBSERVABILITY`不要） | 独立（`DISABLE_ADOT_OBSERVABILITY=true`でAWS標準のADOT自動計装と分離） |
+
+`agent/no_harness/`は、Worker Lambda ⇔ AgentCore Runtime間のトレース連結問題（後述）の原因切り分けのために
+作成した、`BedrockAgentCoreApp`のHarnessを使わない生Starlette実装です。この実装により生のHTTPヘッダーを
+直接確認でき、AgentCore自体は`traceParent`パラメータを正しく転送していること（Harnessは無関係だったこと）の
+特定に使いました。
 
 ## クリーンアップ
 
 ```bash
 aws cloudformation delete-stack --stack-name <SAM_STACK_NAME>
+cd agent && agentcore destroy --dry-run   # 削除対象を確認してから実行すること
 cd agent && agentcore destroy
+cd agent_otel && agentcore destroy --dry-run
+cd agent_otel && agentcore destroy         # 比較検証用エージェント。専用の実行ロールも合わせて削除される
 aws cloudformation delete-stack --stack-name agentcore-cognito   # 他のPoVと共有していない場合のみ
 aws secretsmanager delete-secret --secret-id <STACK_NAME>/datadog-api-key --force-delete-without-recovery
 ```
+
+> ⚠️ `agentcore destroy` は、実行ロールが同じ `.bedrock_agentcore.yaml` 内の他エージェントに
+> 使われていない場合のみ実行ロールも削除します。共有ロールを使うエージェントを追加する場合は、
+> 必ず同じディレクトリ（同じ設定ファイル）内で `agentcore configure` してください
+> （別ディレクトリで設定すると、共有ロールの誤削除を防げません）。
 
 ## セキュリティに関する注意
 
@@ -345,5 +446,6 @@ aws secretsmanager delete-secret --secret-id <STACK_NAME>/datadog-api-key --forc
 
 ## ライセンス
 
+本リポジトリ自体にはLICENSEファイルを設けていません（検証用サンプルとしての公開）。
 ベースとした [aws-samples/sample-ai-agent-architectures-agentcore](https://github.com/aws-samples/sample-ai-agent-architectures-agentcore)
 は MIT-0 License です。

@@ -1,9 +1,21 @@
+import json
 import logging
 import os
 import requests
 import boto3
 from datetime import datetime
 
+from ddtrace.llmobs import LLMObs
+
+LLMObs.enable(
+    agent_service=os.environ.get("DD_LLMOBS_ML_APP_NAME", "ky_agentcore_agent"),
+    api_key=os.environ.get("DD_API_KEY"),
+    site=os.environ.get("DD_SITE", "datadoghq.com"),
+    agentless_enabled=True,
+)
+
+from ddtrace.propagation.http import HTTPPropagator
+from ddtrace.trace import tracer
 from bedrock_agentcore.runtime import BedrockAgentCoreApp
 from langchain_aws import ChatBedrockConverse
 from langgraph.prebuilt import create_react_agent
@@ -11,32 +23,6 @@ from langgraph_checkpoint_aws import AgentCoreMemorySaver
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
-
-
-def _setup_otel():
-    """Send OTel spans for this LangGraph agent directly to Datadog's OTLP intake.
-    AgentCore's default ADOT observability is disabled via DISABLE_ADOT_OBSERVABILITY=true
-    (set as a runtime env var); this is the replacement, per CLAUDE.md's Datadog-only design.
-    """
-    if not os.environ.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"):
-        logger.info("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT not set, skipping OTel setup")
-        return
-
-    from opentelemetry import trace
-    from opentelemetry.sdk.resources import Resource
-    from opentelemetry.sdk.trace import TracerProvider
-    from opentelemetry.sdk.trace.export import BatchSpanProcessor
-    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
-    from openinference.instrumentation.langchain import LangChainInstrumentor
-
-    provider = TracerProvider(resource=Resource.create())
-    provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
-    trace.set_tracer_provider(provider)
-    LangChainInstrumentor().instrument(tracer_provider=provider)
-    logger.info("OTel instrumentation configured, exporting to Datadog OTLP intake")
-
-
-_setup_otel()
 
 app = BedrockAgentCoreApp()
 
@@ -129,11 +115,29 @@ def save_conversation_metadata(session_id: str, actor_id: str, name: str):
         logger.error(f"Failed to save metadata: {e}")
 
 
+def _activate_incoming_trace_context(context):
+    """Link this invocation's ddtrace spans into the caller's trace (e.g. the Worker
+    Lambda's ddtrace span). BedrockAgentCoreApp's own `context.request_headers` filters
+    `traceparent` out, but `context.request` is the underlying (unfiltered) Starlette
+    request object, so we read the raw header from there instead (confirmed empirically
+    that AgentCore does forward `traceparent` at the transport level -- see CLAUDE.md)."""
+    request = getattr(context, "request", None)
+    headers = dict(request.headers) if request is not None else {}
+    try:
+        trace_context = HTTPPropagator.extract(headers)
+        if trace_context.trace_id:
+            tracer.context_provider.activate(trace_context)
+    except Exception:
+        logger.warning("Could not activate incoming trace context", exc_info=True)
+
+
 @app.entrypoint
 def invoke(payload, context=None):
     message = payload.get("prompt", "Hello") if payload else "Hello"
     session_id = payload.get("session_id", "default") if payload else "default"
     actor_id = payload.get("actor_id", "default") if payload else "default"
+
+    _activate_incoming_trace_context(context)
 
     agent, checkpointer = get_agent()
 
@@ -142,7 +146,8 @@ def invoke(payload, context=None):
         save_conversation_metadata(session_id, actor_id, name)
 
     config = {"configurable": {"thread_id": session_id, "actor_id": actor_id}}
-    result = agent.invoke({"messages": [("human", message)]}, config=config)
+    with tracer.trace("agent.invoke"):
+        result = agent.invoke({"messages": [("human", message)]}, config=config)
 
     for msg in reversed(result.get("messages", [])):
         if hasattr(msg, 'content') and msg.type == "ai":

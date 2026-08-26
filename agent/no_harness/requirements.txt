@@ -1,0 +1,7 @@
+starlette
+uvicorn
+boto3
+langchain
+langchain-aws
+langgraph
+ddtrace
