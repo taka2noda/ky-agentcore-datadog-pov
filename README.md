@@ -88,22 +88,16 @@ flowchart LR
 
 #### Worker Lambda ⇔ AgentCore Runtime のトレース連結について
 
-`invoke_agent_runtime` API は `traceParent`（W3C traceparent形式）パラメータを受け付け、AgentCore Runtimeの
-ハーネスコンテナへHTTPヘッダーとして正しく転送します。ただし **AWS Lambda環境では、Lambda自身のX-Rayセグメント用に
-`_X_AMZN_TRACE_ID` 環境変数が常に設定されており、これが存在すると AgentCore はその値から自動生成したトレース
-コンテキストを優先し、明示的に渡した `traceParent` を無視します**（当初はAgentCoreのHarnessがヘッダーを
-フィルタしていることが原因と推測していましたが、Harnessを介さない構成での切り分け検証により、実際にはこの
-Lambda環境変数との干渉が原因であることが判明しました）。
+`invoke_agent_runtime` の `traceParent` パラメータ自体はAgentCoreのハーネスへ正しく転送されますが、
+**AWS Lambda環境が常に設定する `_X_AMZN_TRACE_ID` が存在すると、AgentCore側はそちらを優先して
+`traceParent` を無視します**（Harnessの仕様ではなく、この環境変数との干渉が原因）。そこで
+`invoke_agent_runtime` 呼び出しの直前だけ `_X_AMZN_TRACE_ID` を除去し、呼び出し後に復元しています。
+除去してもAWS側は `traceParent` からX-Rayコンテキストを再生成するため、X-Rayの可視性は失われません。
 
-このため、`invoke_agent_runtime` 呼び出しの直前だけ `_X_AMZN_TRACE_ID` を一時的に除去し、呼び出し後に復元する
-処理を追加しています。除去することでAWS側は `traceParent` から一貫したX-Rayトレースコンテキストを再生成する
-ため、AWS X-Ray側の可視性を失うこともありません。
-
-**このコードはAPMトレースを紐づけるためだけに存在し、エージェントの動作・ビジネスロジックとは完全に独立しています**
-（該当箇所: `functions/worker/services/agent_service.py` の `_current_traceparent()` とその呼び出し部分、
-`agent/agent.py` の `_activate_incoming_trace_context()` と、それが作った連結先となる
-`with tracer.trace("agent.invoke"):` スパン）。トレース連結が不要であれば、これらの呼び出しを削除するだけで
-元の実装（Lambda側とAgentCore側が独立したトレースとしてDatadogに届く状態）に戻せます。
+該当コードは `functions/worker/services/agent_service.py` の `_current_traceparent()`、
+`agent/agent.py` の `_activate_incoming_trace_context()` と連結先の `tracer.trace("agent.invoke")` のみで、
+**トレース連結専用でエージェントのコアロジックとは独立**しています。不要なら削除するだけで元の
+（Lambda側とAgentCore側が独立してDatadogに届く）状態に戻せます。
 
 ## Datadog設定リファレンス（設定箇所と設定内容）
 
