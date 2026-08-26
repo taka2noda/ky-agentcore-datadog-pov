@@ -83,21 +83,8 @@ flowchart LR
 |---|---|---|
 | ① RUM ⇔ APM | RUMのresourceイベント（`fetch /api/agent`）のtrace_idが、Worker LambdaのAPMトレースと一致することを確認 | ✅ 連結確認済み |
 | ② API Lambda ⇔ Worker Lambda | SQS経由でDatadog Data Streams Monitoring（`DD_DATA_STREAMS_ENABLED`）によりtrace_id連結 | ✅ 連結確認済み |
-| ③ Worker Lambda ⇔ AgentCore | `invoke_agent_runtime` の `traceParent` パラメータ経由でtrace_id連結（詳細は下記） | ✅ 連結確認済み |
+| ③ Worker Lambda ⇔ AgentCore | `invoke_agent_runtime` の `traceParent` パラメータ経由でtrace_id連結（詳細は「Datadog設定リファレンス」④） | ✅ 連結確認済み |
 | — 計装方式比較 | ddtrace版（本番）とOTel/openinference版（`agent_otel/`）の両方でLLM Observabilityスパンの到達を個別に確認 | ✅ 両方式で確認済み |
-
-#### Worker Lambda ⇔ AgentCore Runtime のトレース連結について
-
-`invoke_agent_runtime` の `traceParent` パラメータ自体はAgentCoreのハーネスへ正しく転送されますが、
-**AWS Lambda環境が常に設定する `_X_AMZN_TRACE_ID` が存在すると、AgentCore側はそちらを優先して
-`traceParent` を無視します**（Harnessの仕様ではなく、この環境変数との干渉が原因）。そこで
-`invoke_agent_runtime` 呼び出しの直前だけ `_X_AMZN_TRACE_ID` を除去し、呼び出し後に復元しています。
-除去してもAWS側は `traceParent` からX-Rayコンテキストを再生成するため、X-Rayの可視性は失われません。
-
-該当コードは `functions/worker/services/agent_service.py` の `_current_traceparent()`、
-`agent/agent.py` の `_activate_incoming_trace_context()` と連結先の `tracer.trace("agent.invoke")` のみで、
-**トレース連結専用でエージェントのコアロジックとは独立**しています。不要なら削除するだけで元の
-（Lambda側とAgentCore側が独立してDatadogに届く）状態に戻せます。
 
 ## Datadog設定リファレンス（設定箇所と設定内容）
 
@@ -204,6 +191,30 @@ LLMObs.enable(
 なお `DISABLE_ADOT_OBSERVABILITY` は設定していません。AWS標準のADOT計装（X-Ray/CloudWatch向け）と
 `ddtrace`（Datadog向け）は独立した計装であり、競合しません。
 
+### ④ Worker Lambda → AgentCore Runtime — トレース連結（`_X_AMZN_TRACE_ID`回避）
+
+**設定箇所**: `functions/worker/services/agent_service.py`（`_current_traceparent()` と呼び出し部分）、
+`agent/agent.py`（`_activate_incoming_trace_context()` と連結先の `tracer.trace("agent.invoke")`）
+
+`invoke_agent_runtime` の `traceParent` パラメータ自体はAgentCoreのハーネスへ正しく転送されますが、
+**AWS Lambda環境が常に設定する `_X_AMZN_TRACE_ID` が存在すると、AgentCore側はそちらを優先して
+`traceParent` を無視します**（Harnessの仕様ではなく、この環境変数との干渉が原因）。そこで
+`invoke_agent_runtime` 呼び出しの直前だけ `_X_AMZN_TRACE_ID` を除去し、呼び出し後に復元しています。
+除去してもAWS側は `traceParent` からX-Rayコンテキストを再生成するため、X-Rayの可視性は失われません。
+
+このコードは**トレース連結専用でエージェントのコアロジックとは独立**しています。不要なら削除するだけで
+元の（Lambda側とAgentCore側が独立してDatadogに届く）状態に戻せます。
+
+### （参考）計装方式比較エージェント（`agent_otel/`）のDatadog固有設定
+
+`agent_otel/agent.py`（OTel/openinference版、詳細は後述「計装方式の比較」）で、生成したOTelスパンを
+Datadogへ送るために必要な設定はこの2つのみです（他のOTel関連コード・環境変数はDatadog固有ではないため対象外）。
+
+| 環境変数 | 値 | 目的 |
+|---|---|---|
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | `https://otlp.<DD_SITE>/v1/traces` | Datadog OTLPインテークへの直接送信先 |
+| `OTEL_EXPORTER_OTLP_TRACES_HEADERS` | `dd-api-key=<DD_API_KEY>,dd-otlp-source=llmobs` | 認証キーと、LLM Observability向けルーティング指定 |
+
 ### 環境変数の対応関係（Unified Service Tagging）
 
 `env` / `version` は3つの計装ポイントすべてで揃え、Datadog上で同一デプロイのデータとして横断的に見られるようにしている。`service`名のみ、AWS側のリソース単位（Lambda関数ごと、AgentCore Runtimeごと）で分けている。
@@ -225,7 +236,8 @@ AgentCore側は `DD_ENV` / `DD_VERSION` 環境変数で、他の計装ポイン�
 - Python 3.11+
 - `pip install bedrock-agentcore-starter-toolkit`（`agentcore` CLI）
 - Amazon Bedrock でのモデルアクセス有効化（Claude Haiku）
-- Datadog アカウント、APIキー（`DD_API_KEY`）、サイト（`DD_SITE`、例: `datadoghq.com`）
+- Datadog アカウント、APIキー（`DD_API_KEY`）、アプリケーションキー（`DD_APP_KEY`、RUM Application作成に必要）、
+  サイト（`DD_SITE`、例: `datadoghq.com`）
 
 ### 1. Cognito（共有基盤）のデプロイ
 
