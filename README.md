@@ -30,7 +30,13 @@ flowchart LR
         DDB[("DynamoDB<br/>Job Status / Conversations")]
     end
 
-    AgentCore["Amazon Bedrock AgentCore Runtime<br/>LangGraph Agent<br/>③ OTel → LLM Observability"]
+    subgraph AgentCoreRuntime["Amazon Bedrock AgentCore Runtime"]
+        Harness["Harness (BedrockAgentCoreApp)<br/>③ OTel → LLM Observability"]
+        LangGraphAgent["LangGraph Agent<br/>(create_react_agent)"]
+        Harness --> LangGraphAgent
+    end
+
+    Note["⚠️ Harness経由の呼び出しのため、<br/>Worker Lambda(APM)とのトレース連結は未達成<br/>（Harnessを介さない構成での再検証を別途予定）"]
 
     User -- "HTTPS" --> CF
     User -. "login (PKCE)" .-> Cognito
@@ -40,8 +46,12 @@ flowchart LR
     APILambda --> SQS
     APILambda --> DDB
     SQS --> Worker
-    Worker --> AgentCore
+    Worker -- "invoke_agent_runtime" --> Harness
     Worker --> DDB
+    Harness -.-> Note
+
+    classDef note fill:#fff3cd,stroke:#d9822b,color:#664d03,text-align:left;
+    class Note note
 ```
 
 | コンポーネント | 役割 |
@@ -52,7 +62,7 @@ flowchart LR
 | API Lambda | ジョブ登録（`POST /api/agent`）とステータス取得（`GET /api/agent/{job_id}`） |
 | SQS（+ DLQ） | 非同期ジョブキュー |
 | Worker Lambda | キューを消費し、AgentCore Runtime を呼び出す（timeout 14分） |
-| Amazon Bedrock AgentCore Runtime | LangGraph エージェント（`create_react_agent` + AgentCore Memory） |
+| Amazon Bedrock AgentCore Runtime | **Harness（`BedrockAgentCoreApp`）経由で** LangGraph エージェント（`create_react_agent` + AgentCore Memory）を実行 |
 | DynamoDB | ジョブステータス（TTL 24h）と会話メタデータ |
 
 ## Datadog連携ポイント
@@ -77,10 +87,12 @@ flowchart LR
 - ✅ RUM ⇔ APM のトレース連結（ブラウザでのAPI呼び出しのtrace_idとLambda側APMトレースのtrace_idが一致）
 - ✅ API Lambda ⇔ Worker Lambda のトレース連結（SQS経由のData Streams Monitoring）
 - ⚠️ **既知の制約**: Worker Lambda ⇔ AgentCore Runtime 間のトレース連結は未達成です。
-  `invoke_agent_runtime` API の `traceParent` パラメータは、AgentCore Runtimeのハーネスコンテナへ
+  `invoke_agent_runtime` API の `traceParent` パラメータは、AgentCore Runtimeの**Harness（`BedrockAgentCoreApp`）**へ
   リクエストヘッダーとして転送されないため（コントロールプレーン内部で消費される想定）、
   Lambda側のAPMトレースとAgentCore側のLLM Observabilityトレースは別のtrace_idになります。
   双方とも独立してDatadogには届きます。
+  本PoVはAgentCore RuntimeのHarnessを利用する構成のため、この制約はHarnessの仕様に起因すると考えています。
+  Harnessを使わない構成（別途検証予定）でこの制約が解消されるか、切り分けを行う予定です。
 
 ## Datadog設定リファレンス（設定箇所と設定内容）
 
