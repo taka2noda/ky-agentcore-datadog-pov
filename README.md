@@ -202,6 +202,70 @@ LLMObs.enable(
 `invoke_agent_runtime` 呼び出しの直前だけ `_X_AMZN_TRACE_ID` を除去し、呼び出し後に復元しています。
 除去してもAWS側は `traceParent` からX-Rayコンテキストを再生成するため、X-Rayの可視性は失われません。
 
+**送信側（Worker Lambda）**: 現在アクティブなddtraceのトレースコンテキストからW3C `traceparent` 文字列を
+組み立て、`invoke_agent_runtime` 呼び出しの直前だけ `_X_AMZN_TRACE_ID` を退避・削除し、`finally` で復元する。
+
+```python
+def _current_traceparent():
+    from ddtrace.trace import tracer
+    from ddtrace.propagation.http import HTTPPropagator
+
+    context = tracer.current_trace_context()
+    if context is None:
+        return None
+    carrier = {}
+    HTTPPropagator.inject(context, carrier)
+    return carrier.get("traceparent")
+
+
+def invoke_agent(message: str, session_id: str, actor_id: str) -> str:
+    kwargs = {}
+    traceparent = _current_traceparent()
+    if traceparent:
+        kwargs["traceParent"] = traceparent
+
+    saved_xray_trace_id = os.environ.pop("_X_AMZN_TRACE_ID", None)
+    try:
+        response = client.invoke_agent_runtime(
+            agentRuntimeArn=AGENTCORE_RUNTIME_ARN,
+            qualifier="DEFAULT",
+            payload=json.dumps({"prompt": message, "session_id": session_id, "actor_id": actor_id}),
+            **kwargs
+        )
+    finally:
+        if saved_xray_trace_id is not None:
+            os.environ["_X_AMZN_TRACE_ID"] = saved_xray_trace_id
+    ...
+```
+
+**受信側（AgentCore Runtime）**: `BedrockAgentCoreApp` が組み立てる `context.request_headers` は
+`traceparent` をフィルタして除外してしまうため、フィルタされていない生のStarlette `Request`
+（`context.request`）から直接ヘッダーを読み、ddtraceのアクティブなトレースコンテキストとして設定する。
+`activate()` はコンテキストを設定するだけでスパンは作らないため、連結先として `tracer.trace("agent.invoke")`
+で実際のスパンを作る。
+
+```python
+def _activate_incoming_trace_context(context):
+    request = getattr(context, "request", None)
+    headers = dict(request.headers) if request is not None else {}
+    try:
+        trace_context = HTTPPropagator.extract(headers)
+        if trace_context.trace_id:
+            tracer.context_provider.activate(trace_context)
+    except Exception:
+        logger.warning("Could not activate incoming trace context", exc_info=True)
+
+
+@app.entrypoint
+def invoke(payload, context=None):
+    ...
+    _activate_incoming_trace_context(context)
+    ...
+    with tracer.trace("agent.invoke"):
+        result = agent.invoke({"messages": [("human", message)]}, config=config)
+    ...
+```
+
 このコードは**トレース連結専用でエージェントのコアロジックとは独立**しています。不要なら削除するだけで
 元の（Lambda側とAgentCore側が独立してDatadogに届く）状態に戻せます。
 
