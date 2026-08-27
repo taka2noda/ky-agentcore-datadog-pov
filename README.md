@@ -44,7 +44,7 @@ flowchart LR
     APILambda --> SQS
     APILambda --> DDB
     SQS --> Worker
-    Worker -- "invoke_agent_runtime<br/>(traceParent付与でAPMトレース連結)" --> Harness
+    Worker -- "invoke_agent_runtime<br/>(payloadにtrace headers埋め込みでAPMトレース連結)" --> Harness
     Worker --> DDB
 ```
 
@@ -83,7 +83,7 @@ flowchart LR
 |---|---|---|
 | ① RUM ⇔ APM | RUMのresourceイベント（`fetch /api/agent`）のtrace_idが、Worker LambdaのAPMトレースと一致することを確認 | ✅ 連結確認済み |
 | ② API Lambda ⇔ Worker Lambda | SQS経由でDatadog Data Streams Monitoring（`DD_DATA_STREAMS_ENABLED`）によりtrace_id連結 | ✅ 連結確認済み |
-| ③ Worker Lambda ⇔ AgentCore | `invoke_agent_runtime` の `traceParent` パラメータ経由でtrace_id連結（詳細は「Datadog設定リファレンス」④） | ✅ 連結確認済み |
+| ③ Worker Lambda ⇔ AgentCore | JSONペイロード経由でtrace_id連結（詳細は「Datadog設定リファレンス」④） | ✅ 連結確認済み |
 | — 計装方式比較 | ddtrace版（本番）とOTel/openinference版（`agent_otel/`）の両方でLLM Observabilityスパンの到達を個別に確認 | ✅ 両方式で確認済み |
 
 ## Datadog設定リファレンス（設定箇所と設定内容）
@@ -176,7 +176,7 @@ LLMObs.enable(
 
 `ddtrace` はLangGraph/LangChain/Bedrock呼び出しをこの1回の `enable()` 呼び出しだけで自動計装します
 （このスパンツリー自体を作るための手動コードは不要。ただし `agent.py` には後述のトレース連結専用に
-`with tracer.trace("agent.invoke"):` という手動スパンを1箇所だけ追加しています）。環境変数は
+`tracer.start_span("agent.invoke", ...)` という手動スパンを1箇所だけ追加しています）。環境変数は
 `agentcore deploy --env KEY=VALUE ...` で指定します（`.bedrock_agentcore.yaml` には保存されないため、
 デプロイのたびに毎回フルセットで指定する必要がある点に注意）。
 
@@ -191,83 +191,80 @@ LLMObs.enable(
 なお `DISABLE_ADOT_OBSERVABILITY` は設定していません。AWS標準のADOT計装（X-Ray/CloudWatch向け）と
 `ddtrace`（Datadog向け）は独立した計装であり、競合しません。
 
-### ④ Worker Lambda → AgentCore Runtime — トレース連結（`_X_AMZN_TRACE_ID`回避）
+### ④ Worker Lambda → AgentCore Runtime — トレース連結（JSONペイロード経由）
 
-**設定箇所**: `functions/worker/services/agent_service.py`（`_current_traceparent()` と呼び出し部分）、
-`agent/agent.py`（`_activate_incoming_trace_context()` と連結先の `tracer.trace("agent.invoke")`）
+**設定箇所**: `functions/worker/services/agent_service.py`（`_current_trace_headers()` と呼び出し部分）、
+`agent/agent.py`（`_extract_incoming_trace_context()` と連結先の `tracer.start_span(child_of=...)`）
 
-`invoke_agent_runtime` の `traceParent` パラメータ自体はAgentCoreのハーネスへ正しく転送されますが、
-**AWS Lambda環境が常に設定する `_X_AMZN_TRACE_ID` が存在すると、AgentCore側はそちらを優先して
-`traceParent` を無視します**（Harnessの仕様ではなく、この環境変数との干渉が原因）。そこで
-`invoke_agent_runtime` 呼び出しの直前だけ `_X_AMZN_TRACE_ID` を除去し、呼び出し後に復元しています。
-除去してもAWS側は `traceParent` からX-Rayコンテキストを再生成するため、X-Rayの可視性は失われません。
+`invoke_agent_runtime` はSigV4署名されたAWS API呼び出しであり、任意のHTTPヘッダーを自由に付与できる
+リクエストではありません。API自体は `traceParent` パラメータを持ちますが、**AWS Lambda環境が常に設定する
+`_X_AMZN_TRACE_ID` が存在すると、AgentCore側はそちらを優先してこのパラメータを無視する**ことが検証で
+判明しました（Harnessの仕様ではなく、この環境変数との干渉が原因）。この挙動はAWS側の非公開の内部動作に
+依存するため、`traceParent` パラメータは使わず、**ddtraceのトレースヘッダーをJSONペイロード自体に埋め込む**
+方式を採用しています（[taka2noda/sample-ai-agent-architectures-agentcore](https://github.com/taka2noda/sample-ai-agent-architectures-agentcore) の iteration-2 と同じ方式）。
 
-**送信側（Worker Lambda）**: 現在アクティブなddtraceのトレースコンテキストからW3C `traceparent` 文字列を
-組み立て、`invoke_agent_runtime` 呼び出しの直前だけ `_X_AMZN_TRACE_ID` を退避・削除し、`finally` で復元する。
+**送信側（Worker Lambda）**: 現在アクティブなddtraceのトレースコンテキストをヘッダー形式の辞書に変換し、
+`payload` の `_datadog_trace_headers` フィールドとして埋め込む。
 
 ```python
-def _current_traceparent():
+def _current_trace_headers():
     from ddtrace.trace import tracer
     from ddtrace.propagation.http import HTTPPropagator
 
     context = tracer.current_trace_context()
     if context is None:
         return None
-    carrier = {}
-    HTTPPropagator.inject(context, carrier)
-    return carrier.get("traceparent")
+    headers = {}
+    HTTPPropagator.inject(context, headers)
+    return headers
 
 
 def invoke_agent(message: str, session_id: str, actor_id: str) -> str:
-    kwargs = {}
-    traceparent = _current_traceparent()
-    if traceparent:
-        kwargs["traceParent"] = traceparent
+    payload = {"prompt": message, "session_id": session_id, "actor_id": actor_id}
+    trace_headers = _current_trace_headers()
+    if trace_headers:
+        payload["_datadog_trace_headers"] = trace_headers
 
-    saved_xray_trace_id = os.environ.pop("_X_AMZN_TRACE_ID", None)
-    try:
-        response = client.invoke_agent_runtime(
-            agentRuntimeArn=AGENTCORE_RUNTIME_ARN,
-            qualifier="DEFAULT",
-            payload=json.dumps({"prompt": message, "session_id": session_id, "actor_id": actor_id}),
-            **kwargs
-        )
-    finally:
-        if saved_xray_trace_id is not None:
-            os.environ["_X_AMZN_TRACE_ID"] = saved_xray_trace_id
+    response = client.invoke_agent_runtime(
+        agentRuntimeArn=AGENTCORE_RUNTIME_ARN,
+        qualifier="DEFAULT",
+        payload=json.dumps(payload)
+    )
     ...
 ```
 
-**受信側（AgentCore Runtime）**: `BedrockAgentCoreApp` が組み立てる `context.request_headers` は
-`traceparent` をフィルタして除外してしまうため、フィルタされていない生のStarlette `Request`
-（`context.request`）から直接ヘッダーを読み、ddtraceのアクティブなトレースコンテキストとして設定する。
-`activate()` はコンテキストを設定するだけでスパンは作らないため、連結先として `tracer.trace("agent.invoke")`
-で実際のスパンを作る。
+**受信側（AgentCore Runtime）**: `payload` から `_datadog_trace_headers` を取り出して抽出する。抽出した
+`Context` を `activate()` するだけではLangGraphのPregelランタイム（ノード実行に
+`concurrent.futures.ThreadPoolExecutor` を使う）を跨いで伝播しないため（ddtraceのfutures連携はアクティブな
+**スパン**しかスレッド間で引き継がない）、`tracer.start_span(child_of=...)` で実スパンを作ってから
+`agent.invoke()` を呼ぶ。
 
 ```python
-def _activate_incoming_trace_context(context):
-    request = getattr(context, "request", None)
-    headers = dict(request.headers) if request is not None else {}
-    try:
-        trace_context = HTTPPropagator.extract(headers)
-        if trace_context.trace_id:
-            tracer.context_provider.activate(trace_context)
-    except Exception:
-        logger.warning("Could not activate incoming trace context", exc_info=True)
+def _extract_incoming_trace_context(payload):
+    headers = payload.get("_datadog_trace_headers") if payload else None
+    if not headers:
+        return None
+    return HTTPPropagator.extract(headers)
 
 
 @app.entrypoint
 def invoke(payload, context=None):
     ...
-    _activate_incoming_trace_context(context)
-    ...
-    with tracer.trace("agent.invoke"):
+    trace_context = _extract_incoming_trace_context(payload)
+    span_ctx = (
+        tracer.start_span("agent.invoke", child_of=trace_context, activate=True)
+        if trace_context and trace_context.trace_id
+        else contextlib.nullcontext()
+    )
+    with span_ctx:
         result = agent.invoke({"messages": [("human", message)]}, config=config)
     ...
 ```
 
 このコードは**トレース連結専用でエージェントのコアロジックとは独立**しています。不要なら削除するだけで
-元の（Lambda側とAgentCore側が独立してDatadogに届く）状態に戻せます。
+元の（Lambda側とAgentCore側が独立してDatadogに届く）状態に戻せます。トレードオフとして、AWSネイティブの
+`traceParent` を使わないため、AWS X-Ray側のtrace_idはDatadogのtrace_idと相関しなくなります
+（本PoVはDatadog観測が主目的のため、実害はありません）。
 
 ### （参考）計装方式比較エージェント（`agent_otel/`）のDatadog固有設定
 

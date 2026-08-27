@@ -1,4 +1,4 @@
-import json
+import contextlib
 import logging
 import os
 import requests
@@ -115,20 +115,19 @@ def save_conversation_metadata(session_id: str, actor_id: str, name: str):
         logger.error(f"Failed to save metadata: {e}")
 
 
-def _activate_incoming_trace_context(context):
-    """Link this invocation's ddtrace spans into the caller's trace (e.g. the Worker
-    Lambda's ddtrace span). BedrockAgentCoreApp's own `context.request_headers` filters
-    `traceparent` out, but `context.request` is the underlying (unfiltered) Starlette
-    request object, so we read the raw header from there instead (confirmed empirically
-    that AgentCore does forward `traceparent` at the transport level -- see CLAUDE.md)."""
-    request = getattr(context, "request", None)
-    headers = dict(request.headers) if request is not None else {}
+def _extract_incoming_trace_context(payload):
+    """Join the caller's (Worker Lambda's) ddtrace trace, if a trace context was passed
+    in the payload. invoke_agent_runtime is a SigV4-signed AWS API call, not a plain HTTP
+    request we control headers on, so the caller can't send this as a real traceparent
+    header -- it rides inside the JSON payload instead (see agent_service.py)."""
+    headers = payload.get("_datadog_trace_headers") if payload else None
+    if not headers:
+        return None
     try:
-        trace_context = HTTPPropagator.extract(headers)
-        if trace_context.trace_id:
-            tracer.context_provider.activate(trace_context)
+        return HTTPPropagator.extract(headers)
     except Exception:
-        logger.warning("Could not activate incoming trace context", exc_info=True)
+        logger.warning("Could not extract incoming trace context", exc_info=True)
+        return None
 
 
 @app.entrypoint
@@ -137,16 +136,24 @@ def invoke(payload, context=None):
     session_id = payload.get("session_id", "default") if payload else "default"
     actor_id = payload.get("actor_id", "default") if payload else "default"
 
-    _activate_incoming_trace_context(context)
-
     agent, checkpointer = get_agent()
 
     if is_new_conversation(session_id, actor_id):
         name = generate_conversation_name(message)
         save_conversation_metadata(session_id, actor_id, name)
 
+    # Activating a bare extracted Context isn't enough: LangGraph's Pregel runtime
+    # executes nodes via concurrent.futures.ThreadPoolExecutor, and ddtrace's futures
+    # integration only propagates an actual *active Span* into worker threads, not a
+    # span-less remote Context. So open a real span as a child of the extracted context.
+    trace_context = _extract_incoming_trace_context(payload)
     config = {"configurable": {"thread_id": session_id, "actor_id": actor_id}}
-    with tracer.trace("agent.invoke"):
+    span_ctx = (
+        tracer.start_span("agent.invoke", child_of=trace_context, activate=True)
+        if trace_context and trace_context.trace_id
+        else contextlib.nullcontext()
+    )
+    with span_ctx:
         result = agent.invoke({"messages": [("human", message)]}, config=config)
 
     for msg in reversed(result.get("messages", [])):
