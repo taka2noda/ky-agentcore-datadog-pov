@@ -1,11 +1,11 @@
 # Amazon Bedrock AgentCore × Datadog Observability PoV
 
 Amazon Bedrock AgentCore 上で動く非同期チャットエージェントに対して、Datadog による
-E2Eオブザーバビリティ（RUM / APM / LLM Observability）を組み込んだサンプル実装です。
+E2Eオブザーバビリティ（RUM / APM / LLM Observability / MCP連携）を組み込んだサンプル実装です。
 
 - フロントエンド〜API Gateway〜Lambda〜SQS〜AgentCore Runtime までの非同期構成
-- Datadog RUM Browser SDK、Datadog Lambda Extension、ddtrace LLM Observability の3点を実際に組み込み
-- 実際にAWS上へデプロイし、Datadogにデータが到達することをMCP経由で検証済み
+- Datadog RUM Browser SDK、Datadog Lambda Extension、ddtrace LLM Observability、Datadog MCP Serverの4点を実装
+- 実際にAWS上へデプロイし、Datadog MCP経由でDatadog側にデータが到達していることを確認済み
 
 > 本リポジトリは [taka2noda/sample-ai-agent-architectures-agentcore](https://github.com/taka2noda/sample-ai-agent-architectures-agentcore)
 > （aws-samples の Bedrock AgentCore アーキテクチャ集）の iteration-0 / iteration-3 をベースに、
@@ -33,7 +33,9 @@ flowchart LR
     subgraph AgentCoreRuntime["Amazon Bedrock AgentCore Runtime"]
         Harness["Harness (BedrockAgentCoreApp)<br/>③ ddtrace/LLM Observability"]
         LangGraphAgent["LangGraph Agent<br/>(create_react_agent)"]
+        MCP["🐶 Datadog MCP Server<br/>⑤ APM/LLM Obs/Logsをツールとして照会"]
         Harness --> LangGraphAgent
+        LangGraphAgent -. "ツール呼び出し" .-> MCP
     end
 
     User -- "HTTPS" --> CF
@@ -56,35 +58,29 @@ flowchart LR
 | API Lambda | ジョブ登録（`POST /api/agent`）とステータス取得（`GET /api/agent/{job_id}`） |
 | SQS（+ DLQ） | 非同期ジョブキュー |
 | Worker Lambda | キューを消費し、AgentCore Runtime を呼び出す（timeout 14分） |
-| Amazon Bedrock AgentCore Runtime | **Harness（`BedrockAgentCoreApp`）経由で** LangGraph エージェント（`create_react_agent` + AgentCore Memory）を実行 |
+| Amazon Bedrock AgentCore Runtime | LangGraph エージェント（`create_react_agent`）を実行。Datadog MCP Serverをツールとして利用可能 |
 | DynamoDB | ジョブステータス（TTL 24h）と会話メタデータ |
 
-## Datadog連携ポイント
+`AgentCoreRuntimeArn`パラメータ（`infra/samconfig.toml` / `sam deploy --parameter-overrides`）で、
+Worker Lambdaが呼び出すAgentCore Runtimeを以下の2種類から選択できます。
 
-構成図中の3箇所にDatadogの計装を追加しています。
+| Runtime | エントリーポイント | Harness | Memory | Datadog MCP |
+|---|---|---|---|---|
+| `ky_agentcore_agent`（本番） | `agent/agent.py` | あり（`BedrockAgentCoreApp`） | あり（`AgentCoreMemorySaver`、会話履歴を`ConversationMetadataTable`に記録） | なし |
+| `ky_agentcore_agent_no_harness`（診断用） | `agent/no_harness/agent_no_harness.py` | なし（生Starlette実装） | なし | あり |
+
+いずれも`/invocations`が`{"prompt": ...}`を受けて`{"response": ...}`を返す共通の契約を持つため、
+Worker Lambda・API Gateway・フロントエンドは変更なしにどちらのRuntimeにも接続できます。
+
+## Datadog連携ポイント
 
 | # | 対象 | 内容 |
 |---|---|---|
 | ① | 静的フロントエンド | [Datadog RUM Browser SDK](https://docs.datadoghq.com/real_user_monitoring/browser/)（CDN経由）。`allowedTracingUrls` によりAPM/LLM Observabilityとトレースを接続 |
 | ② | API Lambda / Worker Lambda | [Datadog Lambda Extension](https://docs.datadoghq.com/serverless/aws_lambda/) + Pythonランタイム Layer。ハンドラを `datadog_lambda.handler.handler` にリダイレクトし、APMトレース・ログ・Data Streams Monitoringを有効化 |
 | ③ | AgentCore Runtime のハーネス（LangGraph） | [`ddtrace` の LLM Observability SDK](https://docs.datadoghq.com/llm_observability/)（`LLMObs.enable(...)`）でLangGraph/Bedrock呼び出しを自動計装し、Datadogへ直接送信 |
-
-### 動作確認結果
-
-実際にAWSへデプロイし、Datadog MCP（Datadogへのクエリツール）を使って以下を確認済みです（2026-08-26時点 / `us-west-2` / `ky-agentcore-pov` スタック）。
-
-| Datadog計装ポイント | 確認内容 | 状態 |
-|---|---|---|
-| ① RUM | `application: ky-agentcore-pov`。session / view / action / resource イベントの到達 | ✅ 到達確認済み |
-| ② APM (Lambda) | `service: agent-api` / `agent-worker`。`env:dev`, `version:1.0.0` | ✅ 到達確認済み |
-| ③ LLM Observability | `service: ky_agentcore_agent`。LangGraph / ChatBedrockConverse スパン（入出力・トークン数含む） | ✅ 到達確認済み |
-
-| トレース連結 | 確認内容 | 状態 |
-|---|---|---|
-| ① RUM ⇔ APM | RUMのresourceイベント（`fetch /api/agent`）のtrace_idが、Worker LambdaのAPMトレースと一致することを確認 | ✅ 連結確認済み |
-| ② API Lambda ⇔ Worker Lambda | SQS経由でDatadog Data Streams Monitoring（`DD_DATA_STREAMS_ENABLED`）によりtrace_id連結 | ✅ 連結確認済み |
-| ③ Worker Lambda ⇔ AgentCore | JSONペイロード経由でtrace_id連結（詳細は「Datadog設定リファレンス」④） | ✅ 連結確認済み |
-| — 計装方式比較 | ddtrace版（本番）とOTel/openinference版（`agent_otel/`）の両方でLLM Observabilityスパンの到達を個別に確認 | ✅ 両方式で確認済み |
+| ④ | Worker Lambda ⇔ AgentCore Runtime | SigV4署名APIでは付与できないトレースヘッダーをJSONペイロードに埋め込み、Lambda側とAgentCore側のトレースを連結 |
+| ⑤ | AgentCore Runtime（no_harness） | [Datadog MCP Server](https://docs.datadoghq.com/bits_ai/mcp_server/setup/)をエージェントのツールとして接続し、APM/LLM Observability/ログを照会 |
 
 ## Datadog設定リファレンス（設定箇所と設定内容）
 
@@ -122,7 +118,7 @@ window.DD_RUM.init({
 | `sessionReplaySampleRate` | `20` | セッションリプレイを20%サンプリングで有効化 |
 | `allowedTracingUrls` | 現在のオリジン（CloudFrontドメイン）に `datadog,tracecontext` 形式を許可 | RUM↔APMのトレース接続。Lambda側の`DD_TRACE_PROPAGATION_STYLE=datadog,tracecontext`と対応させる |
 
-RUM Applicationの作成（Datadog Public API、MCPに専用ツールがないためAPI直叩き）:
+RUM Applicationの作成（Datadog Public API）:
 
 ```bash
 curl -X POST "https://api.datadoghq.com/api/v2/rum/applications" \
@@ -159,7 +155,7 @@ IAMには `secretsmanager:GetSecretValue`（`DatadogApiKeySecretArn`向け）を
 
 **APIキーの格納箇所**: Secrets Manager シークレット（`<STACK_NAME>/datadog-api-key`）に `DD_API_KEY` の値をそのまま保存し、上記 `DD_API_KEY_SECRET_ARN` で参照。
 
-### ③ AgentCore Runtime ハーネス — ddtrace / LLM Observability
+### ③ AgentCore Runtime（本番）— ddtrace / LLM Observability
 
 **設定箇所**: `agent/agent.py`（モジュール読み込み時に実行する `LLMObs.enable(...)`）
 
@@ -167,18 +163,29 @@ IAMには `secretsmanager:GetSecretValue`（`DatadogApiKeySecretArn`向け）を
 from ddtrace.llmobs import LLMObs
 
 LLMObs.enable(
-    agent_service=os.environ.get("DD_LLMOBS_ML_APP_NAME", "ky_agentcore_agent"),
+    ml_app=os.environ.get("DD_LLMOBS_ML_APP_NAME", "ky_agentcore_agent"),
     api_key=os.environ.get("DD_API_KEY"),
     site=os.environ.get("DD_SITE", "datadoghq.com"),
     agentless_enabled=True,
 )
 ```
 
-`ddtrace` はLangGraph/LangChain/Bedrock呼び出しをこの1回の `enable()` 呼び出しだけで自動計装します
-（このスパンツリー自体を作るための手動コードは不要。ただし `agent.py` には後述のトレース連結専用に
-`tracer.start_span("agent.invoke", ...)` という手動スパンを1箇所だけ追加しています）。環境変数は
-`agentcore deploy --env KEY=VALUE ...` で指定します（`.bedrock_agentcore.yaml` には保存されないため、
-デプロイのたびに毎回フルセットで指定する必要がある点に注意）。
+`ddtrace` はLangGraph/LangChain/Bedrock呼び出しをこの1回の `enable()` 呼び出しだけで自動計装します。
+`agent.py` には、Worker LambdaとのAPMトレース連結専用に `tracer.start_span("agent.invoke", ...)` という
+手動スパンを1箇所だけ追加しています（詳細は「④ トレース連結」参照）。
+
+環境変数は `agentcore deploy --env KEY=VALUE ...` で指定します。`.bedrock_agentcore.yaml` には保存されないため、
+デプロイのたびに毎回フルセットで指定する必要があります。
+
+```bash
+agentcore deploy \
+  --env "DD_API_KEY=${DD_API_KEY}" \
+  --env "DD_SITE=datadoghq.com" \
+  --env "DD_LLMOBS_ML_APP_NAME=ky_agentcore_agent" \
+  --env "DD_TRACE_PROPAGATION_STYLE=datadog,tracecontext" \
+  --env "DD_ENV=dev" \
+  --env "DD_VERSION=1.0.0"
+```
 
 | 環境変数 | 値 | 目的 |
 |---|---|---|
@@ -188,23 +195,19 @@ LLMObs.enable(
 | `DD_TRACE_PROPAGATION_STYLE` | `datadog,tracecontext` | RUM/Lambda側と揃えるトレースコンテキスト形式 |
 | `DD_ENV` / `DD_VERSION` | `dev` / `1.0.0` | Unified Service Tagging |
 
-なお `DISABLE_ADOT_OBSERVABILITY` は設定していません。AWS標準のADOT計装（X-Ray/CloudWatch向け）と
+`DISABLE_ADOT_OBSERVABILITY` は設定していません。AWS標準のADOT計装（X-Ray/CloudWatch向け）と
 `ddtrace`（Datadog向け）は独立した計装であり、競合しません。
 
 ### ④ Worker Lambda → AgentCore Runtime — トレース連結（JSONペイロード経由）
 
-**設定箇所**: `functions/worker/services/agent_service.py`（`_current_trace_headers()` と呼び出し部分）、
-`agent/agent.py`（`_extract_incoming_trace_context()` と連結先の `tracer.start_span(child_of=...)`）
+**設定箇所**: `functions/worker/services/agent_service.py`（`_current_trace_headers()`）、
+`agent/agent.py`（`_extract_incoming_trace_context()`）
 
-`invoke_agent_runtime` はSigV4署名されたAWS API呼び出しであり、任意のHTTPヘッダーを自由に付与できる
-リクエストではありません。API自体は `traceParent` パラメータを持ちますが、**AWS Lambda環境が常に設定する
-`_X_AMZN_TRACE_ID` が存在すると、AgentCore側はそちらを優先してこのパラメータを無視する**ことが検証で
-判明しました（Harnessの仕様ではなく、この環境変数との干渉が原因）。この挙動はAWS側の非公開の内部動作に
-依存するため、`traceParent` パラメータは使わず、**ddtraceのトレースヘッダーをJSONペイロード自体に埋め込む**
-方式を採用しています（[taka2noda/sample-ai-agent-architectures-agentcore](https://github.com/taka2noda/sample-ai-agent-architectures-agentcore) の iteration-2 と同じ方式）。
+`invoke_agent_runtime` はSigV4署名されたAWS API呼び出しであり、任意のHTTPヘッダーを付与できないため、
+ddtraceのトレースヘッダーをJSONペイロード自体に埋め込んで受け渡します
+（[taka2noda/sample-ai-agent-architectures-agentcore](https://github.com/taka2noda/sample-ai-agent-architectures-agentcore) の iteration-2 と同じ方式）。
 
-**送信側（Worker Lambda）**: 現在アクティブなddtraceのトレースコンテキストをヘッダー形式の辞書に変換し、
-`payload` の `_datadog_trace_headers` フィールドとして埋め込む。
+**送信側（Worker Lambda）**:
 
 ```python
 def _current_trace_headers():
@@ -233,11 +236,10 @@ def invoke_agent(message: str, session_id: str, actor_id: str) -> str:
     ...
 ```
 
-**受信側（AgentCore Runtime）**: `payload` から `_datadog_trace_headers` を取り出して抽出する。抽出した
-`Context` を `activate()` するだけではLangGraphのPregelランタイム（ノード実行に
-`concurrent.futures.ThreadPoolExecutor` を使う）を跨いで伝播しないため（ddtraceのfutures連携はアクティブな
-**スパン**しかスレッド間で引き継がない）、`tracer.start_span(child_of=...)` で実スパンを作ってから
-`agent.invoke()` を呼ぶ。
+**受信側（AgentCore Runtime）**: `payload` から `_datadog_trace_headers` を取り出して抽出する。LangGraphの
+Pregelランタイムはノード実行に`concurrent.futures.ThreadPoolExecutor`を使い、ddtraceのfutures連携はアクティブな
+**スパン**しかスレッド間で伝播しないため、`Context`をactivateするだけでなく`tracer.start_span(child_of=...)`で
+実スパンを作ってから`agent.invoke()`を呼ぶ。
 
 ```python
 def _extract_incoming_trace_context(payload):
@@ -261,10 +263,126 @@ def invoke(payload, context=None):
     ...
 ```
 
-このコードは**トレース連結専用でエージェントのコアロジックとは独立**しています。不要なら削除するだけで
-元の（Lambda側とAgentCore側が独立してDatadogに届く）状態に戻せます。トレードオフとして、AWSネイティブの
-`traceParent` を使わないため、AWS X-Ray側のtrace_idはDatadogのtrace_idと相関しなくなります
-（本PoVはDatadog観測が主目的のため、実害はありません）。
+このコードはトレース連結専用でエージェントのコアロジックとは独立しています。不要な場合はこれらの関数呼び出しを
+削除するだけで、Lambda側とAgentCore側が独立してDatadogに届く元の状態に戻せます。トレードオフとして、AWSネイティブの
+`traceParent`パラメータを使わないため、AWS X-Ray側のtrace_idはDatadogのtrace_idと相関しません
+（本PoVはDatadog観測が主目的のため実害はありません）。
+
+### ⑤ AgentCore Runtime（no_harness）— Datadog MCP Server連携
+
+**設定箇所**: `agent/no_harness/agent_no_harness.py`、`agent/no_harness/requirements.txt`（`langchain-mcp-adapters` 追加）
+
+`bedrock_agentcore`のHarnessを使わない生Starlette実装（`agent/no_harness/agent_no_harness.py`）に、
+エージェント自身が[Datadog MCP Server](https://docs.datadoghq.com/bits_ai/mcp_server/setup/)経由で
+DatadogのAPM/LLM Observability/ログを**照会するツール**として利用できる構成を追加しています。
+
+**環境変数の読み込みとMCP接続URL組み立て**:
+
+```python
+DD_SITE = os.environ.get("DD_SITE", "datadoghq.com")
+DD_MCP_TOKEN = os.environ.get("DD_MCP_TOKEN")
+DD_MCP_TOOLSETS = os.environ.get("DD_MCP_TOOLSETS", "core,apm,llmobs")
+DD_MCP_URL = f"https://mcp.{DD_SITE}/api/unstable/mcp-server/mcp?toolsets={DD_MCP_TOOLSETS}"
+```
+
+**MCP接続・ツール取得**（`_load_datadog_mcp_tools()`）— `DD_MCP_TOKEN`未設定時は空リストを返し、ローカルツールなしで
+動作するフォールバックを持つ。JSON Schemaに`properties`キーを持たない一部のDatadog MCPツール
+（`get_user_config`など内部用の引数なしツール）は、`langchain_core`側の`BaseTool.args`実装が`KeyError`を
+送出するため事前に除外している:
+
+```python
+async def _load_datadog_mcp_tools():
+    if not DD_MCP_TOKEN:
+        return []
+    client = MultiServerMCPClient({
+        "datadog": {
+            "transport": "streamable_http",
+            "url": DD_MCP_URL,
+            "headers": {"Authorization": f"Bearer {DD_MCP_TOKEN}"},
+        }
+    })
+    tools = await client.get_tools()
+
+    usable_tools = []
+    for tool in tools:
+        try:
+            tool.args
+        except KeyError:
+            continue
+        usable_tools.append(tool)
+    return usable_tools
+```
+
+**エージェント初期化とエントリーポイント**（`get_agent()` / `invocations()`）— `langchain-mcp-adapters`の
+MCPツールは非同期の`_arun`のみ実装しているため、エントリーポイントは`await agent.ainvoke(...)`を使用する:
+
+```python
+async def get_agent():
+    global _agent
+    if _agent is None:
+        llm = ChatBedrockConverse(model=MODEL_ID, region_name=AWS_REGION)
+        datadog_tools = await _load_datadog_mcp_tools()
+        _agent = create_react_agent(llm, datadog_tools)
+    return _agent
+
+
+async def invocations(request):
+    ...
+    with tracer.trace("agent.invoke"):
+        agent = await get_agent()
+        result = await agent.ainvoke({"messages": [("human", message)]})
+    ...
+```
+
+**デプロイ時の環境変数**（`agentcore deploy --env`、他の`DD_*`環境変数と合わせてフルセットで指定）:
+
+```bash
+agentcore deploy --agent ky_agentcore_agent_no_harness \
+  --env "DD_API_KEY=${DD_API_KEY}" \
+  --env "DD_SITE=datadoghq.com" \
+  --env "DD_LLMOBS_ML_APP_NAME=ky_agentcore_agent_no_harness" \
+  --env "DD_TRACE_PROPAGATION_STYLE=datadog,tracecontext" \
+  --env "DD_TRACE_SAMPLE_RATE=1" \
+  --env "DD_TRACE_LANGCHAIN_ENABLED=false" \
+  --env "DD_MCP_TOKEN=${DD_MCP_TOKEN}" \
+  --env "DD_MCP_TOOLSETS=core,apm,llmobs"
+```
+
+| 環境変数 | 値 | 目的 |
+|---|---|---|
+| `DD_MCP_TOKEN` | Datadog Service Account Token（SAT） | MCP ServerへのBearer認証 |
+| `DD_MCP_TOOLSETS` | `core,apm,llmobs` | 有効化するtoolset。`core`がログ/メトリクス/トレース（serverless相当を含む）、`apm`がAPMトレース詳細分析、`llmobs`がLLM/Agent Observability。専用の「serverless」toolsetは存在しないため`core`で代替 |
+| `DD_TRACE_LANGCHAIN_ENABLED` | `false` | [dd-trace-py#18561](https://github.com/DataDog/dd-trace-py/issues/18561)の回避策として必須 |
+| `DD_TRACE_SAMPLE_RATE` | `1` | APMトレースを100%サンプリング（診断用エージェントのため） |
+
+**SATの発行**: Datadog Organization Settings → Service Accounts → Access Tokens → New Token（スコープは
+使用するtoolsetに必要な最小権限に絞る）。詳細は[Service Access Tokensのドキュメント](https://docs.datadoghq.com/account_management/service-access-tokens/)を参照。
+
+**SATの保管方法**（macOSキーチェーン、既存の`DD_API_KEY`等と同じ方式）:
+
+```bash
+security add-generic-password -a "$USER" -s "DD_MCP_TOKEN" -w "<SAT値>"
+# ~/.zshrc に追記
+export DD_MCP_TOKEN=$(security find-generic-password -a "$USER" -s "DD_MCP_TOKEN" -w 2>/dev/null)
+```
+
+**動作確認方法**: Cognitoテストユーザーで認証しAPI経由（またはCLIで`agentcore invoke`）でDatadogツールの
+利用を促すプロンプトを送ると、実データに基づく回答が返る。Datadog側では`service:ky_agentcore_agent_no_harness.default`の
+`agent.invoke`スパン配下に、ddtraceのMCPクライアント自動計装（[MCP auto instrumentation](https://docs.datadoghq.com/llm_observability/instrument/auto_instrumentation/?tab=python)）
+による以下のスパンツリーが単一トレースとして記録され、Agent Obs UI上でもLangGraphのエージェントスパンの
+子として`client_tool_call`（実際のツール呼び出し）が同一トレース内に表示される。
+
+```
+POST /invocations → agent.invoke → langgraph...LangGraph → RunnableSeq.tools → ClientSession → client_tool_call
+```
+
+**既知の制約**:
+
+- `no_harness`はMemory非対応・`ConversationMetadataTable`への書き込みも行わないため、本番フロントエンドの
+  「会話一覧」サイドバーは空のままになる（チャット単体の送受信は問題なく動作）。
+- `toolsets=all`を指定すると362個のツール定義がBedrockへのプロンプトに含まれ
+  `ValidationException: prompt is too long`で初回呼び出しから失敗する。必要なtoolsetのみを
+  `DD_MCP_TOOLSETS`で明示的に絞り込むこと。
 
 ### （参考）計装方式比較エージェント（`agent_otel/`）のDatadog固有設定
 
@@ -278,16 +396,15 @@ Datadogへ送るために必要な設定はこの2つのみです（他のOTel�
 
 ### 環境変数の対応関係（Unified Service Tagging）
 
-`env` / `version` は3つの計装ポイントすべてで揃え、Datadog上で同一デプロイのデータとして横断的に見られるようにしている。`service`名のみ、AWS側のリソース単位（Lambda関数ごと、AgentCore Runtimeごと）で分けている。
+`env` / `version` は各計装ポイントで揃え、Datadog上で同一デプロイのデータとして横断的に見られるようにしている。`service`名のみ、AWS側のリソース単位（Lambda関数ごと、AgentCore Runtimeごと）で分けている。
 
 | | env | version | service |
 |---|---|---|---|
 | フロントエンド (RUM) | dev | 1.0.0 | agent-frontend |
 | API Lambda (APM) | dev | 1.0.0 | agent-api |
 | Worker Lambda (APM) | dev | 1.0.0 | agent-worker |
-| AgentCore Runtime (LLM Observability) | dev | 1.0.0 | `ky_agentcore_agent`（`DD_LLMOBS_ML_APP_NAME`） |
-
-AgentCore側は `DD_ENV` / `DD_VERSION` 環境変数で、他の計装ポイントとenv/versionを揃えている。
+| AgentCore Runtime 本番 (LLM Observability) | dev | 1.0.0 | `ky_agentcore_agent`（`DD_LLMOBS_ML_APP_NAME`） |
+| AgentCore Runtime no_harness (LLM Observability + MCP) | dev | 1.0.0 | `ky_agentcore_agent_no_harness`（`DD_LLMOBS_ML_APP_NAME`） |
 
 ## デプロイ手順
 
@@ -299,6 +416,7 @@ AgentCore側は `DD_ENV` / `DD_VERSION` 環境変数で、他の計装ポイン�
 - Amazon Bedrock でのモデルアクセス有効化（Claude Haiku）
 - Datadog アカウント、APIキー（`DD_API_KEY`）、アプリケーションキー（`DD_APP_KEY`、RUM Application作成に必要）、
   サイト（`DD_SITE`、例: `datadoghq.com`）
+- （no_harnessのDatadog MCP連携を使う場合）Datadog Service Account Token（`DD_MCP_TOKEN`）
 
 ### 1. Cognito（共有基盤）のデプロイ
 
@@ -324,6 +442,8 @@ aws cognito-idp admin-set-user-password --user-pool-id "$USER_POOL_ID" \
 
 ### 2. AgentCore Runtime のデプロイ
 
+**本番エージェント（`ky_agentcore_agent`、Harnessあり）**:
+
 ```bash
 cd agent
 EXECUTION_ROLE_ARN=$(aws cloudformation describe-stacks --stack-name agentcore-cognito \
@@ -338,18 +458,44 @@ agentcore configure \
   --region <REGION> \
   --non-interactive
 
-# Datadog ddtrace設定込みでデプロイ（--env は毎回フルセットで指定する必要がある。
-# .bedrock_agentcore.yaml には保存されないため、省略すると計装が無効化される）
 agentcore deploy \
-  --env DD_API_KEY="${DD_API_KEY}" \
-  --env DD_SITE=<DD_SITE> \
-  --env DD_LLMOBS_ML_APP_NAME=ky_agentcore_agent \
-  --env DD_TRACE_PROPAGATION_STYLE=datadog,tracecontext \
-  --env DD_ENV=dev \
-  --env DD_VERSION=1.0.0
+  --env "DD_API_KEY=${DD_API_KEY}" \
+  --env "DD_SITE=<DD_SITE>" \
+  --env "DD_LLMOBS_ML_APP_NAME=ky_agentcore_agent" \
+  --env "DD_TRACE_PROPAGATION_STYLE=datadog,tracecontext" \
+  --env "DD_ENV=dev" \
+  --env "DD_VERSION=1.0.0"
 ```
 
-デプロイ後に出力される Agent ARN / Memory ID を、Memory機能用にSSMパラメータへ保存します。
+**診断用エージェント（`ky_agentcore_agent_no_harness`、Datadog MCP連携）**（任意、同じ`agent/`ディレクトリの
+`.bedrock_agentcore.yaml`に追加登録する）:
+
+```bash
+cd agent
+agentcore configure \
+  --entrypoint no_harness/agent_no_harness.py \
+  --name ky_agentcore_agent_no_harness \
+  --execution-role "$EXECUTION_ROLE_ARN" \
+  --deployment-type direct_code_deploy \
+  --runtime PYTHON_3_11 \
+  --region <REGION> \
+  --non-interactive
+
+agentcore deploy --agent ky_agentcore_agent_no_harness \
+  --env "DD_API_KEY=${DD_API_KEY}" \
+  --env "DD_SITE=<DD_SITE>" \
+  --env "DD_LLMOBS_ML_APP_NAME=ky_agentcore_agent_no_harness" \
+  --env "DD_TRACE_PROPAGATION_STYLE=datadog,tracecontext" \
+  --env "DD_TRACE_SAMPLE_RATE=1" \
+  --env "DD_TRACE_LANGCHAIN_ENABLED=false" \
+  --env "DD_MCP_TOKEN=${DD_MCP_TOKEN}" \
+  --env "DD_MCP_TOOLSETS=core,apm,llmobs"
+```
+
+`--env`は`.bedrock_agentcore.yaml`に保存されないため、`agentcore deploy`を実行するたびに毎回フルセットで
+指定する必要があります。
+
+デプロイ後に出力される本番エージェントのAgent ARN / Memory IDを、Memory機能用にSSMパラメータへ保存します。
 
 ```bash
 aws ssm put-parameter --name /agentcore/memory-id --value "<MEMORY_ID>" --type String --overwrite
@@ -366,6 +512,8 @@ aws secretsmanager create-secret \
 
 ### 4. SAMスタック（API/SQS/Worker/CloudFront）のデプロイ
 
+`AgentCoreRuntimeArn`に、接続したいAgentCore Runtime（本番または`no_harness`のいずれか）のARNを指定します。
+
 ```bash
 cd infra
 sam build
@@ -378,7 +526,8 @@ sam deploy \
     "DatadogApiKeySecretArn=<SECRETS_MANAGER_ARN>"
 ```
 
-デプロイ結果の `CloudFrontDomain` 出力値が、アプリケーションのURLです。
+デプロイ結果の `CloudFrontDomain` 出力値が、アプリケーションのURLです。接続先のRuntimeを切り替える場合は、
+`AgentCoreRuntimeArn`パラメータを変更して`sam deploy`を再実行します。
 
 ### 5. フロントエンドの反映
 
@@ -453,7 +602,7 @@ agentcore launch --agent ky_agentcore_agent_otel \
 ├── agent/                    # AgentCore Runtime にデプロイするLangGraphエージェント（本番、ddtrace採用）
 │   ├── agent.py
 │   ├── requirements.txt
-│   └── no_harness/            # 診断用: Harnessを使わない生Starlette実装（下記「計装方式の比較」参照）
+│   └── no_harness/            # Harnessを使わない生Starlette実装 + Datadog MCP Server連携
 ├── agent_otel/                # 計装方式比較用: OTel/openinference版のエージェント実装
 │   ├── agent.py
 │   └── requirements.txt
@@ -482,10 +631,8 @@ OpenTelemetry SDK + `openinference-instrumentation-langchain`版の実装を`age
 | スパンの粒度 | starlette.request → agent.invoke → langgraph.request → langchain.request → bedrock_runtime.command → urllib3.request まで詳細に分解 | LangGraph実行・LLM呼び出し単位（`operationname: Internal`、`resourcename: LangGraph` / `ChatBedrockConverse`） |
 | ADOTとの関係 | 独立（`DISABLE_ADOT_OBSERVABILITY`不要） | 独立（`DISABLE_ADOT_OBSERVABILITY=true`でAWS標準のADOT自動計装と分離） |
 
-`agent/no_harness/`は、Worker Lambda ⇔ AgentCore Runtime間のトレース連結問題（後述）の原因切り分けのために
-作成した、`BedrockAgentCoreApp`のHarnessを使わない生Starlette実装です。この実装により生のHTTPヘッダーを
-直接確認でき、AgentCore自体は`traceParent`パラメータを正しく転送していること（Harnessは無関係だったこと）の
-特定に使いました。
+`agent/no_harness/`は、`bedrock_agentcore`のHarnessを使わない生Starlette実装です。生のHTTPヘッダーへ直接
+アクセスできるため、Harnessを介さない計装の挙動確認や、Datadog MCP Server連携の実装先として使用しています。
 
 ## クリーンアップ
 
@@ -511,8 +658,9 @@ aws secretsmanager delete-secret --secret-id <STACK_NAME>/datadog-api-key --forc
 - `frontend/index.html` の RUM `clientToken` はクライアント公開が前提のトークンですが、
   `applicationId` と合わせて環境固有の値のため、フォークして利用する場合は各自のDatadog組織で
   作成し直してください。
-- Datadog API Key・AWSアカウントID・Cognito User Pool IDなど環境固有の値は環境変数 / Secrets Manager /
-  デプロイ時パラメータで注入する設計とし、コード・テンプレートにはハードコードしていません。
+- Datadog API Key・AWSアカウントID・Cognito User Pool ID・Datadog SATなど環境固有の値は環境変数 /
+  Secrets Manager / macOSキーチェーン / デプロイ時パラメータで注入する設計とし、コード・テンプレートには
+  ハードコードしていません。
 
 ## ライセンス
 

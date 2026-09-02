@@ -11,6 +11,10 @@ https://github.com/taka2noda/sample-ai-agent-architectures-agentcore/blob/main/i
 instead of the raw OpenTelemetry SDK, and manually activates the incoming W3C
 traceparent as the current ddtrace trace context before invoking the agent, since
 we have direct access to raw headers here (unlike the Harness path).
+
+Also wires up the Datadog MCP Server as an agent tool (SAT bearer auth), same
+approach as the reference repo's iteration-1-mcp-datadog,
+https://github.com/taka2noda/sample-ai-agent-architectures-agentcore/blob/main/iteration-1-mcp-datadog/agent/agent.py
 """
 import json
 import logging
@@ -33,6 +37,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from langchain_aws import ChatBedrockConverse
+from langchain_mcp_adapters.client import MultiServerMCPClient
 from langgraph.prebuilt import create_react_agent
 
 logging.basicConfig(level=logging.INFO)
@@ -41,14 +46,55 @@ logger = logging.getLogger(__name__)
 AWS_REGION = os.environ.get("AWS_REGION", "us-west-2")
 MODEL_ID = "global.anthropic.claude-haiku-4-5-20251001-v1:0"
 
+DD_SITE = os.environ.get("DD_SITE", "datadoghq.com")
+DD_MCP_TOKEN = os.environ.get("DD_MCP_TOKEN")
+DD_MCP_TOOLSETS = os.environ.get("DD_MCP_TOOLSETS", "core,apm,llmobs")
+DD_MCP_URL = f"https://mcp.{DD_SITE}/api/unstable/mcp-server/mcp?toolsets={DD_MCP_TOOLSETS}"
+
 _agent = None
 
 
-def get_agent():
+async def _load_datadog_mcp_tools():
+    """Connect to the Datadog MCP Server over streamable HTTP, authenticated with a
+    Service Account Token (SAT) passed as a bearer token. Returns [] (agent still
+    works with no tools) if no token is configured, so the agent doesn't hard-fail
+    just because this capability isn't set up yet.
+    """
+    if not DD_MCP_TOKEN:
+        return []
+    client = MultiServerMCPClient({
+        "datadog": {
+            "transport": "streamable_http",
+            "url": DD_MCP_URL,
+            "headers": {"Authorization": f"Bearer {DD_MCP_TOKEN}"},
+        }
+    })
+    tools = await client.get_tools()
+
+    # A handful of Datadog MCP tools (zero-argument/internal ones, e.g.
+    # get_user_config) return a JSON schema with no "properties" key.
+    # langchain_core.tools.base.BaseTool.args assumes "properties" always
+    # exists and raises KeyError otherwise -- and so does ddtrace's LangGraph
+    # integration, which reads the same property to build its LLM
+    # Observability tool manifest at create_react_agent() time, crashing
+    # every invocation before it even runs. Drop those tools rather than
+    # crash agent initialization.
+    usable_tools = []
+    for tool in tools:
+        try:
+            tool.args
+        except KeyError:
+            continue
+        usable_tools.append(tool)
+    return usable_tools
+
+
+async def get_agent():
     global _agent
     if _agent is None:
         llm = ChatBedrockConverse(model=MODEL_ID, region_name=AWS_REGION)
-        _agent = create_react_agent(llm, [])
+        datadog_tools = await _load_datadog_mcp_tools()
+        _agent = create_react_agent(llm, datadog_tools)
     return _agent
 
 
@@ -69,8 +115,8 @@ async def invocations(request):
     message = payload.get("prompt", "Hello")
 
     with tracer.trace("agent.invoke"):
-        agent = get_agent()
-        result = agent.invoke({"messages": [("human", message)]})
+        agent = await get_agent()
+        result = await agent.ainvoke({"messages": [("human", message)]})
 
     text = ""
     for msg in reversed(result.get("messages", [])):

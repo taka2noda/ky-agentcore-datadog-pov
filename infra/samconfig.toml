@@ -10,3 +10,18 @@ s3_prefix = "ky-agentcore-pov"
 region = "us-west-2"
 confirm_changeset = true
 capabilities = "CAPABILITY_IAM"
+
+# Parameter values for the two AgentCore Runtime targets (see README.md "アーキテクチャ" table).
+# Pass one of these sets via `sam deploy --parameter-overrides` to select which Runtime
+# the Worker Lambda invokes.
+#
+# ky_agentcore_agent (production, Harness + Memory):
+#   AgentCoreRuntimeArn=arn:aws:bedrock-agentcore:us-west-2:770341584863:runtime/ky_agentcore_agent-jvLaNR6809
+#   AgentCoreMemoryId=ky_agentcore_agent_mem-nCia3W4CdN
+#   CognitoUserPoolArn=arn:aws:cognito-idp:us-west-2:770341584863:userpool/us-west-2_rZm2x4no0
+#   DatadogApiKeySecretArn=arn:aws:secretsmanager:us-west-2:770341584863:secret:ky-agentcore-pov/datadog-api-key-73BH88
+#   DatadogSite=datadoghq.com DatadogEnv=dev DatadogVersion=1.0.0
+#
+# ky_agentcore_agent_no_harness (diagnostic, no Harness, Datadog MCP Server connected):
+#   AgentCoreRuntimeArn=arn:aws:bedrock-agentcore:us-west-2:770341584863:runtime/ky_agentcore_agent_no_harness-CU2Vtq3jLs
+#   (other parameters same as above)
